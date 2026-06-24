@@ -1,97 +1,181 @@
-# Axol RL: imitation learning that learns to adapt
+# Axol RL
 
-This repo is a proof-of-concept for one simple idea:
+This repository contains PyBullet experiments for the Almond Axol robot model.
+It has two main parts:
 
-> Axol can learn a robot skill from demonstrations, but imitation alone usually only works well near the places it was shown. I added a reinforcement-learning fine-tuning step so the same policy can practice in simulation and work at new positions without collecting a new human demo for every case.
+1. `after.py` / root v2 demo: a single-arm pick-and-place policy that starts from imitation learning and is then fine-tuned with reinforcement learning.
+2. `bimanual/`: a two-arm table demo with a scripted suction controller and support for residual PPO.
 
-In plain words: **demos teach the robot what to do. RL teaches it how to keep doing it when the world moves around.**
+The repo also includes a local copy of the upstream Axol SDK in `axol/` for reference.
 
-The prototype uses the real Almond Axol robot model in PyBullet. The robot picks up a block and places it into a bin. The point is not just that the robot can do pick-and-place. The point is that the policy starts from imitation and then improves through RL so it can handle positions outside the original demonstrations.
+## Screenshots
 
-## What It Shows
-
-| V2 RL pick-and-place | Same policy, held-out placement |
+| V2 single-arm policy | V2 held-out placement |
 |---|---|
-| <img src="docs/images/v2-place-front.png" width="360" alt="Axol right arm placing the red cube into the green bin"> | <img src="docs/images/v2-place-angle.png" width="360" alt="Axol right arm placing the red cube into the green bin from another angle"> |
+| <img src="docs/images/v2-place-front.png" width="360" alt="Axol right arm placing a red cube into a green bin"> | <img src="docs/images/v2-place-angle.png" width="360" alt="Axol right arm placing a red cube into a green bin from another view"> |
 
-The main demo is the **v2 RL policy**:
-
-- The robot uses a trained policy, not a hand-coded motion path.
-- The cube and target are placed in held-out spots.
-- The policy was first shaped by imitation, then improved with RL.
-- The final result is smoother and more reliable than imitation alone.
-
-There is also a bimanual demo showing both Axol arms coordinating on the table:
-
-| Bimanual setup | Both arms placing blocks |
+| Bimanual table scene | Bimanual placement scene |
 |---|---|
-| <img src="docs/images/bimanual-wide.png" width="360" alt="Two Axol arms over a table with red and blue bins"> | <img src="docs/images/bimanual-place.png" width="360" alt="Two Axol arms placing blocks into bins"> |
+| <img src="docs/images/bimanual-wide.png" width="360" alt="Two Axol arms over red and blue table targets"> | <img src="docs/images/bimanual-place.png" width="360" alt="Two Axol arms placing objects into bins"> |
 
-The bimanual demo is currently a scripted controller. It is useful for showing the robot model, workspace, and two-arm task setup. The main RL selling point is the single-arm v2 policy.
-
-## The Pitch
-
-The current Axol SDK is built around imitation learning:
+## Repository Layout
 
 ```text
-collect demonstrations -> train imitation policy -> run policy
+AXOLRL/
+  README.md
+
+  after.py
+  before.py
+  axol_env.py
+  bc_model.py
+  collect_demos.py
+  train_bc.py
+  finetune_true.py
+  rewards.py
+  finetuned_points.zip
+  imitation_policy.zip
+  obs_stats_points.npz
+  assets/
+
+  rl/
+    Compact research bundle for the imitation + PPO experiments.
+
+  bimanual/
+    Two-arm PyBullet environment, scripted controller, PPO residual trainer,
+    and a saved PPO checkpoint.
+
+  axol/
+    Local copy of the Almond Axol SDK repository.
+
+  docs/images/
+    README images.
 ```
 
-That is a strong foundation, but it has a natural limit. A behavior-cloned policy usually works best near the exact situations it saw during demonstrations. If the cube, bin, angle, or workspace changes, the usual answer is: collect more demos.
+## Install
 
-That gets expensive fast.
-
-This repo adds the missing middle step:
-
-```text
-collect demonstrations -> train imitation policy -> RL fine-tune -> run stronger policy
-```
-
-The demo is meant to show this clearly:
-
-1. Imitation gives the robot the basic skill.
-2. RL lets the robot practice many variations in simulation.
-3. The final policy handles positions it was not directly shown.
-4. This reduces the need to manually teleoperate every possible setup.
-
-That is the core Shawn/Almond selling point:
-
-> Axol should not only copy demonstrations. It should use demonstrations as the starting point, then improve itself through reinforcement learning.
-
-## Results
-
-For the right-arm pick-and-place task:
-
-| Policy | What it means | Result |
-|---|---|---|
-| Imitation only | Learned from demos, no RL adaptation | Works near demos, struggles out-of-distribution |
-| RL fine-tuned | Starts from imitation, then practices with reward | Handles held-out positions much better |
-| V2 demo policy | Clean packaged policy used by `after.py` | Places successfully across the held-out GUI demo |
-
-The important point is not a single number. The important point is the before/after behavior: **the same skill becomes more useful after RL fine-tuning because it is no longer limited to only the demonstrated spots.**
-
-## Run The Main V2 GUI
-
-From the repo root:
+Create an environment from the repo root:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+```
+
+If PyBullet fails to build on macOS with a C++ header error, use the macOS SDK headers:
+
+```bash
+pip install setuptools wheel numpy
+export SDKROOT="$(xcrun --show-sdk-path)"
+export CXXFLAGS="-isysroot $SDKROOT -I$SDKROOT/usr/include/c++/v1"
+pip install pybullet
+```
+
+## V2 Single-Arm Demo
+
+Run the final v2 policy:
+
+```bash
+source .venv/bin/activate
 python after.py
 ```
 
-This runs the trained v2 pick-and-place policy:
+This opens a PyBullet GUI and runs the trained right-arm pick-and-place policy.
+The robot picks up a red cube and places it into a green bin.
 
-- `after.py`
-- `axol_env.py`
-- `finetuned_points.zip`
-- `obs_stats_points.npz`
-- `assets/`
+The minimal files needed for this v2 runtime are:
 
-Those are the key runtime pieces for the v2 RL GUI.
+```text
+after.py
+axol_env.py
+finetuned_points.zip
+obs_stats_points.npz
+assets/
+requirements.txt
+```
 
-## Run The Bimanual GUI
+### What the v2 policy is
+
+The v2 policy is an imitation-learning policy that was later improved with PPO.
+It is not a manually scripted motion path.
+
+At a high level, the pipeline is:
+
+```text
+scripted expert demonstrations
+        -> behavior cloning / imitation policy
+        -> PPO fine-tuning
+        -> finetuned_points.zip
+```
+
+### Imitation learning in this repo
+
+The imitation stage is behavior cloning.
+
+Behavior cloning means:
+
+1. The environment generates expert examples.
+2. Each example contains an observation and the expert action for that observation.
+3. A neural network is trained with supervised learning to copy those actions.
+4. At test time, the network receives a new observation and predicts the action directly.
+
+In this repo, the expert is a scripted PyBullet controller. In the real Axol SDK,
+the expert would usually be a human teleoperator collecting demonstrations.
+The learning idea is the same: copy expert behavior from recorded examples.
+
+The important files are:
+
+| File | Purpose |
+|---|---|
+| `collect_demos.py` | Collects expert observations/actions into `demos.npz`. |
+| `train_bc.py` | Trains the behavior-cloning model from `demos.npz`. |
+| `bc_model.py` | Defines the imitation policy network. |
+| `imitation_policy.zip` | Saved imitation-only policy used by `before.py`. |
+| `before.py` | Runs the imitation-only baseline on held-out positions. |
+
+The imitation policy learns the skill from a limited set of demonstrated cube/bin
+positions. That is intentionally narrow: the point is to create a realistic
+imitation-learning limitation. A behavior-cloned policy can look good near the
+training examples but become unreliable when the cube or bin is placed in a new
+part of the table.
+
+That is why `before.py` and `after.py` use the same held-out seeds. `before.py`
+shows the imitation-only policy. `after.py` shows the policy after the RL stage.
+
+### PPO fine-tuning for v2
+
+After behavior cloning, the same policy is fine-tuned with PPO.
+
+PPO stands for Proximal Policy Optimization. It is a reinforcement-learning
+algorithm that updates a policy using rewards while keeping each update small
+enough to avoid completely destroying the current behavior.
+
+For this task, the reward comes from the pick-and-place goal:
+
+- get near the cube
+- grasp the cube
+- carry it toward the bin
+- release it inside the bin
+- avoid bad motion and collisions
+
+The trainer is `finetune_true.py`. It warm-starts from the imitation behavior,
+then continues training in simulation. The output policy used by the v2 demo is:
+
+```text
+finetuned_points.zip
+```
+
+The observation normalization used with that policy is:
+
+```text
+obs_stats_points.npz
+```
+
+That normalization file matters. The policy was trained on normalized
+observations, so the GUI demo needs the same stats at runtime.
+
+## Bimanual Demo
+
+Run the two-arm GUI:
 
 ```bash
 cd bimanual
@@ -99,68 +183,127 @@ source ../.venv/bin/activate
 python run_demo.py --bimanual --episodes 5 --slow 0.08
 ```
 
-This runs the two-arm table demo. Again, this one is scripted right now. It is included because it shows the broader Axol workspace and the direction for future bimanual RL work.
+This opens a PyBullet scene with both Axol arms over a longer table.
+The right arm handles the red object/bin side and the left arm handles the blue
+object/bin side.
 
-## Repo Layout
+### What is scripted vs PPO in `bimanual/`
 
-```text
-AXOLRL/
-  README.md
-  after.py
-  axol_env.py
-  finetuned_points.zip
-  obs_stats_points.npz
-  assets/
+The default bimanual command above runs the scripted two-arm suction controller.
+It does not load a policy unless `--policy` is provided.
 
-  rl/
-    Compact RL research bundle.
-    Includes before/after RL demos, PPO fine-tuning code, policy checkpoints,
-    observation stats, rewards, and the Axol assets needed to reproduce the RL path.
+The folder also includes residual PPO support:
 
-  bimanual/
-    Two-arm PyBullet demo with the Axol model.
-    Current version is scripted and useful as the base for future bimanual RL.
-
-  axol/
-    Local copy of the Almond Axol SDK repository.
-
-  docs/images/
-    README screenshots.
+```bash
+cd bimanual
+source ../.venv/bin/activate
+python run_demo.py --policy ppo_axol.zip
 ```
 
-## What Is Honest About This
+For bimanual mode with a policy:
 
-This is a prototype, not a finished production robot stack.
+```bash
+python run_demo.py --bimanual --policy ppo_axol.zip --episodes 5 --slow 0.08
+```
 
-The demo uses:
+The PPO setup in `bimanual/` is residual PPO. The environment first computes a
+safe IK/scripted-prior joint target, then PPO predicts a small correction:
 
-- PyBullet simulation
-- low-dimensional state observations
-- a small neural policy
-- a hand-written reward
-- PPO fine-tuning
+```text
+final_joint_target = IK_prior + clamp(policy_action) * RESIDUAL_CLAMP
+```
 
-The production version for the real Axol SDK would need:
+This is different from the root v2 policy. In the root v2 demo, the policy is
+the main controller. In the bimanual PPO setup, PPO is a small residual on top of
+an already-working controller.
 
-- fine-tuning on the actual LeRobot policy format
-- vision observations, not just state
-- sim-to-real work or careful real-world RL
-- stronger evaluation across many randomized tasks
-- eventually, bimanual RL instead of a scripted two-arm controller
+The reason for residual PPO is safety and stability. Random PPO actions should
+not be able to throw the arm through the table. The action is clamped to a small
+joint-space adjustment, and the environment still applies collision checks and
+rollback guards.
 
-But the prototype proves the important architectural point: **RL can be added after imitation learning to make an Axol policy adapt beyond the demonstrations.**
+Important bimanual files:
 
-## Why This Matters
+| File | Purpose |
+|---|---|
+| `bimanual/axol_env.py` | Two-arm environment, suction model, guards, reward, and residual action handling. |
+| `bimanual/run_demo.py` | GUI runner for scripted or PPO-residual demos. |
+| `bimanual/train_ppo.py` | PPO trainer using Stable-Baselines3. |
+| `bimanual/ppo_axol.zip` | Saved PPO residual checkpoint. |
+| `bimanual/smoke_test.py` | Headless checks for the environment. |
 
-- **Less teleoperation:** humans do not need to demonstrate every possible cube/bin position.
-- **Better generalization:** the policy learns to handle unseen placements.
-- **Cleaner product story:** Axol policies can move from copying to practicing.
-- **Fits the SDK:** RL fine-tuning can be an added stage after imitation training, not a replacement for the current pipeline.
+## The `rl/` Bundle
 
-The final message is simple:
+The `rl/` folder is a compact bundle of the research files used while testing
+the imitation-to-RL path.
 
-> I found the missing capability in the imitation stack, built a working prototype on the Axol model, and showed how RL fine-tuning can turn a demo-trained policy into a more adaptive robot policy.
+It includes:
+
+```text
+rl/demo_rl_before_after.py
+rl/demo_rl_after_only.py
+rl/demo_after_only.py
+rl/finetune_true.py
+rl/rewards.py
+rl/bc_model.py
+rl/data/
+rl/policies/
+rl/assets/
+```
+
+Notes on the checkpoints in `rl/policies/`:
+
+| Checkpoint | Meaning |
+|---|---|
+| `imitation_rl_demo.zip` | Imitation baseline for the RL comparison. |
+| `finetuned_rl_demo.zip` | PPO-only fine-tuned checkpoint. |
+| `finetuned_rl_demo_v2.zip` | Additional PPO checkpoint copy. |
+| `finetuned_demo.zip` | Cleaner visual checkpoint that used extra expert-refresh examples; useful for demos, but not pure PPO-only RL. |
+
+The root v2 demo uses `finetuned_points.zip`, not the `rl/policies/` files.
+
+## Algorithm Summary
+
+### Root v2
+
+```text
+Demonstrations:
+  scripted expert generates observation/action pairs
+
+Imitation:
+  behavior cloning trains a neural policy to copy those actions
+
+RL:
+  PPO starts from the imitation behavior and trains against task reward
+
+Runtime:
+  after.py loads finetuned_points.zip and obs_stats_points.npz
+```
+
+### Bimanual
+
+```text
+Base controller:
+  scripted IK + suction state machine
+
+PPO:
+  residual policy predicts small corrections around the scripted target
+
+Runtime:
+  run_demo.py --bimanual runs scripted bimanual control
+  run_demo.py --policy ppo_axol.zip runs PPO residual control
+```
+
+## Notes
+
+- This is a simulation repo, not real-robot deployment code.
+- The robot model and meshes come from the Almond Axol project.
+- The root v2 demo focuses on imitation learning followed by RL fine-tuning.
+- The bimanual folder focuses on two-arm PyBullet control and residual PPO.
+- The README images are stored in `docs/images/` so they render on GitHub.
 
 ## Attribution
 
-The robot model in `assets/` and the SDK copy in `axol/` come from [almond-bot/axol](https://github.com/almond-bot/axol) and are subject to that project's license. The RL prototype code and packaged demos in this repo were built for this proof-of-concept.
+The Axol SDK copy in `axol/` and the robot assets are from
+[almond-bot/axol](https://github.com/almond-bot/axol). The PyBullet imitation,
+PPO, and demo packaging in this repository were organized for these experiments.
