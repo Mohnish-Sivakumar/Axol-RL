@@ -1,0 +1,41 @@
+# Python environment / caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Training logs
+*.log
+
+# Experimental checkpoints & data — only the canonical demo artifacts are tracked:
+#   demos.npz, bc_policy.pt, obs_stats_points.npz, imitation_policy.zip, finetuned_points.zip
+*_leftonly.*
+finetuned.zip
+finetuned_demo.zip
+finetuned_points_v*.zip
+finetuned_points_t16.zip
+finetuned_points_preMotion.zip
+finetuned_rl_demo*.zip
+imitation_rl_demo.zip
+ppo_axol.zip
+obs_stats.npz
+obs_stats_demo*.npz
+
+# Internal dev tools, scratch scripts, and earlier-wave handoff notes
+diag_3005.py
+scan_seeds.py
+smoke_test.py
+rl_finetune.py
+train_ppo.py
+run_demo.py
+demo_adaptation.py
+demo_after_only.py
+demo_rl_after_only.py
+demo_rl_before_after.py
+WAVE2_GUIDE.md
+WAVE3_GUIDE.md
+WAVE4_GUIDE.md
+
+# OS noise
+.DS_Store
