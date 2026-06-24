@@ -1,0 +1,128 @@
+---
+title: "Web Control Panel"
+description: "Drive Axol from a browser — connect the Axol host and robot, assign the cameras, then run any operation without touching the terminal."
+---
+
+The **web control panel** is a browser UI for driving Axol without the terminal. It wraps the four core operations — **teleoperation**, **gravity compensation**, **data collection**, and **policy inference** — behind connect/run buttons, with live status for the robot motors and the camera setup.
+
+It's served by [`axol serve`](/cli/serve) and runs each operation **in-process** inside that server, so it's a drop-in alternative to the per-command CLI workflow.
+
+{/* SCREENSHOT: control-panel-overview.png — full control panel (connections bar on top, an operation selected below) */}
+<img src="/assets/control-panel-overview.png" alt="Axol web control panel" />
+
+## Start the server
+
+With the [one-command install](/installation), the server is already running on the robot machine (the computer wired to the robot, with the ZED cameras attached) as a root systemd service that starts at boot and restarts automatically — open [axol.almond.bot](https://axol.almond.bot) and connect to the host.
+
+On a development install, start it yourself:
+
+```bash
+axol serve
+```
+
+This prints a local and a LAN URL (HTTPS by default):
+
+```
+Axol control panel:
+  Local : https://localhost:8001
+  LAN   : https://192.168.1.50:8001
+```
+
+Open the **Local** URL on the host, or the **LAN** URL from another machine on the same network (accept the self-signed certificate once). The control panel lives at `/control`.
+
+<Note>
+  For a development install, the local UI must be built once (`cd web && npm install`, then `npm run build` for the `axol-vr-client` and `app` workspaces) — or skip the build and use the hosted UI at [axol.almond.bot](https://axol.almond.bot), which connects to your `axol serve` directly. See [Development install](/advanced/development-install#build-the-web-ui).
+</Note>
+
+<Tip>
+  The nav bar's **Quickstart** button has copyable commands for installing the CLI and launching the server.
+</Tip>
+
+## Connections
+
+The top of the panel is a row of tiles — **Axol Host**, **Axol**, **Cameras**, and **Quest USB** — each with a colored status dot.
+
+{/* SCREENSHOT: control-panel-connections.png — close-up of the connection tiles (Axol Host / Axol / Cameras / Quest USB) */}
+<img src="/assets/control-panel-connections.png" alt="Connection tiles: Axol Host, Axol, Cameras, Quest USB" />
+
+### Axol Host
+
+The **Axol Host** is the machine running `axol serve` — the computer wired to the robot, with the ZED cameras attached. Press **Connect** on the tile to open the host dialog and enter its address (just the IP — port `8001` is assumed). When connected, the tile shows the host's name and a green dot; press the power button to disconnect. Teleop and gravity comp need only this connection.
+
+### Axol
+
+Press **Connect** to bring up the robot. Under the hood this:
+
+- Enables the CAN interfaces, running [`can.setup`](/cli/can-setup) automatically the first time if the host hasn't been configured yet.
+- Pings all 16 motors once per second while idle, so the tile reflects live motor health (a green/red dot per joint, grouped **L** / **R**).
+
+The server runs as root under the one-command install's systemd service, so CAN bring-up needs no password. While a task is running the 1 Hz polling pauses and the robot is handed to the task.
+
+### Cameras
+
+Data collection and policy inference also need the three ZED cameras attached to the host. Press **Configure** to open the **Cameras** dialog.
+
+The dialog **detects the cameras** plugged into the host and lists their serial numbers — assign each one to its slot (overhead / left arm / right arm). If a camera was plugged in after boot and doesn't show up, press **Restart daemon** to restart the ZED X daemon and re-detect. Stereo ZED X cameras are **detected automatically** — a **stereo** / **mono** badge appears next to each assigned slot, so you never flag it manually; a stereo camera captures both eyes from one grab (recorded as `overhead_left` / `overhead_right` during data collection). A **resolution** dropdown sets the capture resolution for all cameras (`SVGA` / `HD1080` / `HD1200`) — this is what the cameras grab and what the headset sees. Data collection records the **dataset** video at its own resolution (`dataset_resolution`, default `SVGA`), downscaled from the capture independently of the headset stream — see [`collect-data`](/cli/collect-data).
+
+The assignments persist in your browser and are sent along when you start an operation — collect data and run policy need all three slots; teleop streams whichever are assigned to the headset.
+
+### Quest USB
+
+The **Quest USB** tile manages the optional [Quest-over-USB](/guides/quest-over-usb) link, which streams controller poses over a USB cable instead of Wi-Fi for lower latency. When a headset is plugged into the host and authorized (accept the **Allow USB debugging?** prompt the first time), the tile sets up the `adb reverse` tunnel **automatically** and turns green (*Controller over USB*); the **Connect** button is a manual fallback / reconnect. Camera video keeps using the LAN — USB carries poses only.
+
+<Warning>
+  Closing the browser tab does **not** stop anything — the robot link and any running operation live in the `serve` process and keep running. Use **Stop** / **Disconnect** (or stop `axol serve`) to tear them down.
+</Warning>
+
+## Operations
+
+Pick an operation from the selector. Each has its own settings form; required fields are shown directly and everything else lives under an **Optional** dropdown. Hover the **ⓘ** next to a field for its description, pulled from the CLI's own help.
+
+{/* SCREENSHOT: control-panel-operation.png — an operation (e.g. Collect Data) showing the settings form, the "Before you can start" blockers, and the Start button */}
+<img src="/assets/control-panel-operation.png" alt="Operation settings and start blockers" />
+
+| Operation | Needs | Notes |
+|---|---|---|
+| **Teleoperation** | Axol (or sim) | Drive the arms from the VR headset. Toggle **sim** to use the browser visualizer with no hardware. If camera slots are assigned, the camera feeds are relayed to the headset automatically — see [Camera views](/guides/vr-interface#camera-views). |
+| **Gravity Compensation** | Axol | Hold the arms weightless for hand-guiding. |
+| **Collect Data** | Axol + Cameras | Record VR teleop episodes to a LeRobot dataset with the cameras. |
+| **Run Policy** | Axol + Cameras | Run a trained policy via LeRobot async inference — locally or on a remote [inference server](/cli/inference-server). |
+
+### Before you can start
+
+The **Start** button stays disabled until everything an operation needs is ready, and a "Before you can start" list spells out what's missing — e.g. *Connect Axol*, *Assign all three camera serials in the Cameras dialog*, or *Set &lt;required field&gt;*.
+
+### Settings persistence & import/export
+
+Each operation's settings are saved to your browser automatically, so they reappear on reload. Use **Export** to download a settings JSON and **Import** to load one — handy for sharing a known-good configuration across machines. (Camera assignments live with the Cameras dialog, not in an operation's export.)
+
+### Running, logs, and stopping
+
+Starting an operation streams its logs into the console at the bottom of the page and shows a status badge. Press **Stop** to end it; the robot link returns to idle 1 Hz polling.
+
+## Run Policy episode controls
+
+While **Run Policy** is live, an **Episode control** box appears in the operation card with three buttons:
+
+| Button | Effect |
+|---|---|
+| **Start episode** | Begin the next rollout (advances the between-episode "reset the scene" gate). |
+| **Save** | Save the current episode and return to the reset gate — press **Start episode** for the next one. |
+| **Discard** | Drop the current episode and return to the reset gate to redo it. |
+
+These mirror the `s` / `r` keystrokes the [`run-policy`](/cli/run-policy) CLI reads from stdin. To end the run entirely, use **Stop** in the card header.
+
+<Note>
+  **Collect Data has no on-screen episode buttons** — recording is driven from the VR controller (press **A** to record/save, **X** to discard, **B** to switch modes). See the [Data Collection guide](/operations/data-collection#controller-layout) for the controller layout.
+</Note>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="serve reference" icon="terminal" href="/cli/serve">
+    Flags, TLS, and what the server exposes.
+  </Card>
+  <Card title="VR interface" icon="vr-cardboard" href="/guides/vr-interface">
+    The in-repo WebXR app that drives teleop and recording.
+  </Card>
+</CardGroup>

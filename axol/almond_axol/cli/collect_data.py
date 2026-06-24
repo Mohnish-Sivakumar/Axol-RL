@@ -1,0 +1,696 @@
+"""
+axol collect-data
+
+Record teleoperation episodes with the Axol robot and three ZED cameras.
+Episode boundaries are driven by VR controller commands:
+  - DATA_COLLECTION → RECORDING:              start collecting frames
+  - RECORDING → DATA_COLLECTION:              stop; save episode (success)
+  - RECORDING → DATA_COLLECTION + reset btn:  stop; discard episode (rerecord)
+
+While saving, the VR headset is pushed into the SAVING state so recording
+controls are blocked until save_episode() completes.
+
+Recording continues until Ctrl+C.
+
+The teleop loop runs at ``--teleop_hz`` and publishes the latest
+``(joint_obs, action)`` snapshot every tick. The dataset itself — frame
+capture, row assembly, encoding, ``save_episode`` — is owned by a separate
+recorder (see :mod:`almond_axol.cli.record_proc`): a subprocess when the video
+relay is up (so the per-frame work never shares the GIL with the control loop),
+or in-process as a fallback when there is no relay. Either way each recorded
+frame is aligned to the joint sample by its shared ``perf_counter`` capture
+timestamp.
+"""
+
+import asyncio
+import logging
+import os
+import socket
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from lerobot.robots.config import RobotConfig
+from lerobot.teleoperators.config import TeleoperatorConfig
+
+from ..lerobot.camera.configuration_zed import ZedCameraConfig, resolution_for_dims
+from ..lerobot.robot.config_axol import AxolRobotConfig
+from ..lerobot.teleop.config_vr import AxolVRTeleopConfig
+from ..utils import affinity
+from ..utils.jetson_diag import TegraStatsDiag
+from ..utils.proc_diag import SystemDiag
+from .config import DatasetResolution, LogLevel, parse
+from .record_proc import (
+    DatasetRecorderProcess,
+    InProcessRecorder,
+    default_vcodec,
+)
+
+if TYPE_CHECKING:
+    from ..lerobot.robot.robot_axol import AxolRobot
+
+_logger = logging.getLogger(__name__)
+
+
+def _default_robot_config() -> AxolRobotConfig:
+    """Default Axol robot config for data collection: three local ZED cameras.
+
+    Each camera's serial number is **required** — draccus takes dict
+    fields as one inline YAML/JSON value, so pass
+    ``--robot_config.cameras "{overhead: {serial: 41234567}, left_arm:
+    {serial: 41234568}, right_arm: {serial: 41234569}}"`` (the zero
+    placeholders below are stripped from the config overlay so draccus
+    enforces the input). Other fields are overridable too, e.g.
+    ``--robot_config.axol_config.left.elbow.kp 60``.
+    """
+    return AxolRobotConfig(
+        cameras={
+            "overhead": ZedCameraConfig(serial=0),
+            "left_arm": ZedCameraConfig(serial=0),
+            "right_arm": ZedCameraConfig(serial=0),
+        },
+        # The control loop runs motion_control every step, whose command replies
+        # keep the joint cache fresh — so the background telemetry poll loop is
+        # redundant CAN/CPU load. Skipping it (telemetry_hz=0) matches `axol
+        # teleop` and keeps the control rate from sagging when teleop engages.
+        telemetry_hz=0.0,
+    )
+
+
+def _register_camera_video(robot: "AxolRobot", teleop: Any) -> None:
+    """Register the ZED cameras as WebRTC video sources for the headset.
+
+    Relays every camera the robot exposes (overhead — or ``overhead_left`` /
+    ``overhead_right`` when stereo — plus both wrist cameras) so the headset can
+    show them. Each camera is registered bare and the relay picks the right
+    WebRTC track per source (see :func:`almond_axol.vr.video._track_for_source`):
+    a gst camera/eye already produces GPU-encoded H.264 access units (its
+    ``subscribe()`` feeds a pre-encoded track — the same grab/encode serves the
+    dataset), while an SDK camera is adapted to a frame-driven source that
+    encodes each frame as soon as it's captured. Reads only consume the latest
+    frame each camera already keeps, so the dataset capture pipeline is never
+    blocked.
+    """
+    if not robot.cameras:
+        return
+
+    try:
+        teleop.set_video_sources(dict(robot.cameras))
+    except Exception as exc:
+        _logger.warning("failed to enable camera video: %s", exc)
+
+
+def _existing_dataset_resolution(dataset_root: "Path") -> str | None:
+    """Resolution name of an existing dataset's recorded images, or ``None``.
+
+    On resume the dataset's image feature shape is fixed (baked into
+    ``meta/info.json`` when the dataset was created), so the relay must deliver
+    frames at that resolution — a differently-sized frame fails LeRobot's
+    ``validate_frame`` and kills the capture thread mid-episode. The caller reads
+    this to pin the relay to the existing resolution. Returns ``None`` if the
+    file/shape can't be read or doesn't map to a known ZED resolution.
+    """
+    import json
+
+    try:
+        data = json.loads((dataset_root / "meta" / "info.json").read_text())
+        features = data.get("features", {})
+    except (OSError, ValueError):
+        return None
+    for key, spec in features.items():
+        if not key.startswith("observation.images."):
+            continue
+        shape = spec.get("shape")
+        if not shape or len(shape) != 3:
+            continue
+        dims = [int(x) for x in shape]
+        # Stored as HWC ((H, W, 3)); tolerate a leading channel dim (CHW) too.
+        h, w = (dims[1], dims[2]) if dims[0] == 3 else (dims[0], dims[1])
+        try:
+            return resolution_for_dims(w, h)
+        except ValueError:
+            return None
+    return None
+
+
+def _start_video_relay(cfg: "CollectDataConfig", dataset_resolution: str) -> Any | None:
+    """Start the out-of-process video relay for data collection.
+
+    The relay subprocess opens the ZED cameras on the GPU-resident gst pipeline,
+    streams the headset view over WebRTC (aiortc), **and** publishes each
+    camera's raw RGB frames back to this process through shared memory for the
+    dataset (see :mod:`almond_axol.vr.shm_frames`). This keeps the control
+    process off the camera grab/encode/RTP path entirely, so the teleop and IK
+    loops stay as fast as ``axol teleop`` — even while recording.
+
+    ``dataset_resolution`` is the effective downscale target for the dataset (raw)
+    branch — the configured value for a fresh dataset, or the existing dataset's
+    resolution when resuming (the caller resolves this; see _run).
+
+    Returns the :class:`VideoRelayProcess`, or ``None`` when it can't be used
+    (no cameras or aiortc unavailable), in which case the caller uses the
+    in-process camera path. The caller must still verify the relay exported raw
+    frames for every observation camera before relying on it.
+    """
+    cameras = getattr(cfg.robot_config, "cameras", {})
+    if not cameras:
+        return None
+    try:
+        from ..vr.video import webrtc_available
+        from ..vr.video_proc import VideoRelayProcess
+    except Exception as exc:  # noqa: BLE001 - aiortc / gst module missing
+        _logger.debug("video relay unavailable: %s", exc)
+        return None
+    if not webrtc_available():
+        return None
+
+    specs: dict[str, dict[str, Any]] = {}
+    for name, camcfg in cameras.items():
+        spec: dict[str, Any] = {
+            "serial": int(camcfg.serial),
+            "fps": camcfg.fps or 60,
+            "stereo": bool(getattr(camcfg, "stereo", False)),
+        }
+        res = camcfg.resolution_name() if hasattr(camcfg, "resolution_name") else None
+        if res:
+            spec["resolution"] = res
+        # Downscale target for the dataset (raw) branch only; the encoded headset
+        # branch keeps the full capture resolution. Clamped to capture in the relay.
+        spec["dataset_resolution"] = dataset_resolution
+        specs[name] = spec
+
+    relay = VideoRelayProcess(specs, want_raw=True)
+    if not relay.has_sources:
+        relay.shutdown()
+        return None
+    return relay
+
+
+@dataclass
+class CollectDataConfig:
+    """Config for ``axol collect-data``.
+
+    ``robot_config`` and ``teleop_config`` are the full lerobot subsystem
+    configs (cameras, per-joint gains, IK, VR server); nest into
+    them from the CLI (e.g. ``--robot_config.axol_config.left_stiffness
+    0.8``) or supply a whole-config file with ``--config_path``.
+    """
+
+    repo_id: str
+    task: str
+    robot_config: RobotConfig = field(default_factory=_default_robot_config)
+    teleop_config: TeleoperatorConfig = field(default_factory=AxolVRTeleopConfig)
+    fps: int = 60
+    teleop_hz: int = 120
+    # Resolution the recorded dataset video is downscaled to (on the relay's VIC,
+    # before frames cross to the control process). The headset/teleop stream
+    # stays at the camera's full capture resolution. Defaults to SVGA (960x600):
+    # full HD1200 frames are ~9 MB each and recording three of them at 60 fps
+    # saturates the Jetson CPU moving raw bytes, collapsing the control loop.
+    # Clamped to the capture resolution, so it only ever downscales.
+    dataset_resolution: DatasetResolution = "SVGA"
+    # Video codec for the recorded LeRobot dataset; defaults per-platform (see
+    # record_proc.default_vcodec). Override with any of LeRobot's
+    # VALID_VIDEO_CODECS (e.g. auto, h264, libsvtav1).
+    vcodec: str = field(default_factory=default_vcodec)
+    root: str | None = None
+    push_to_hub: bool = False
+    rerun_ip: str | None = None
+    rerun_port: int = 9876
+    log_level: LogLevel = "INFO"
+
+
+def main(argv: list[str]) -> None:
+    """Parse the CLI config and run a data-collection session."""
+    cfg = parse(CollectDataConfig, argv)
+    # force=True: importing lerobot (at module load) installs a root handler
+    # and leaves the root level at WARNING, which would otherwise make this a
+    # no-op and silently drop every log_say() status line.
+    logging.basicConfig(level=getattr(logging, cfg.log_level), force=True)
+
+    # System setup (Jetson clock pinning, the GStreamer NVENC stack) is handled
+    # by the host installer + its boot service, not here — see
+    # `axol jetson.setup` / `axol gst.install`. This entry point just runs.
+
+    _run(cfg)
+
+
+def _run(cfg: CollectDataConfig, stop_event: "threading.Event | None" = None) -> None:
+    from lerobot.processor import make_default_processors
+    from lerobot.teleoperators.utils import TeleopEvents
+    from lerobot.utils.constants import ACTION, HF_LEROBOT_HOME, OBS_STR
+    from lerobot.utils.feature_utils import (
+        hw_to_dataset_features,
+    )
+    from lerobot.utils.utils import log_say
+    from lerobot.utils.visualization_utils import init_rerun
+
+    from ..lerobot.robot.robot_axol import AxolRobot
+    from ..lerobot.teleop.teleop_vr import AxolVRTeleop
+    from ..vr.models import VRState
+
+    repo_id = cfg.repo_id
+    task = cfg.task
+    fps = cfg.fps
+    teleop_hz = cfg.teleop_hz
+    vcodec = cfg.vcodec
+    root = cfg.root
+    push_to_hub = cfg.push_to_hub
+    rerun_ip = cfg.rerun_ip
+    rerun_port = cfg.rerun_port
+
+    # Pin the control process to its dedicated cores before any threads are
+    # created (the control loop, VR server, and IK dispatch threads inherit it on
+    # connect), so background recording work — relay, recorder, NVENC encoders,
+    # all pinned to the other cores — can't preempt the 120 Hz loop. Restored in
+    # the finally so a long-lived serve process isn't left pinned. No-op where
+    # affinity isn't available.
+    try:
+        _orig_affinity = os.sched_getaffinity(0)
+    except (AttributeError, OSError):
+        _orig_affinity = None
+    affinity.pin_realtime()
+
+    robot = AxolRobot(cfg.robot_config)
+    teleop = AxolVRTeleop(cfg.teleop_config)
+
+    # Check resume eligibility before connecting (file check only)
+    dataset_root = Path(root) if root else HF_LEROBOT_HOME / repo_id
+    meta = dataset_root / "meta"
+    has_info = (meta / "info.json").exists()
+    is_complete = (
+        has_info and (meta / "tasks.parquet").exists() and (meta / "episodes").is_dir()
+    )
+    if has_info and not is_complete:
+        raise RuntimeError(
+            f"Incomplete dataset found at {dataset_root} (missing tasks.parquet or episodes/). "
+            f"Delete the directory and rerun to start fresh:\n"
+            f"  rm -rf {dataset_root}"
+        )
+
+    # A resumed dataset's image resolution is fixed by its existing metadata, so
+    # the relay must record at it regardless of the configured dataset_resolution
+    # — otherwise the downscaled frames mismatch the stored feature shape and
+    # LeRobot's validate_frame kills the capture thread mid-episode. A fresh
+    # dataset uses the configured resolution.
+    dataset_resolution = cfg.dataset_resolution
+    if is_complete:
+        existing = _existing_dataset_resolution(dataset_root)
+        if existing is None:
+            # We can't read/map the resumed dataset's image resolution, so we
+            # can't guarantee recorded frames match its stored feature shape —
+            # recording would fail LeRobot's validate_frame mid-episode. Fail
+            # fast with guidance instead of crashing the capture thread later.
+            raise ValueError(
+                f"Cannot resume the dataset at {dataset_root}: its recorded image "
+                "resolution couldn't be read from meta/info.json or doesn't map to a "
+                "ZED resolution the recorder produces (SVGA/HD1080/HD1200). Start a "
+                "fresh dataset, or resume one recorded by this tool."
+            )
+        if existing != cfg.dataset_resolution:
+            _logger.warning(
+                "resuming a dataset recorded at %s; recording at %s to match it "
+                "(start a new dataset to record at %s).",
+                existing,
+                existing,
+                cfg.dataset_resolution,
+            )
+        dataset_resolution = existing
+
+    hostname = socket.gethostname()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as _s:
+        _s.connect(("8.8.8.8", 80))
+        local_ip = _s.getsockname()[0]
+    print("Connect the VR app (https://axol.almond.bot) to this machine:")
+    print(f"  Hostname : {hostname}.local")
+    print(f"  IP       : {local_ip}")
+
+    if rerun_ip:
+        init_rerun(session_name="axol_record", ip=rerun_ip, port=rerun_port)
+
+    # Prefer the out-of-process video relay: it owns the cameras (gst grab +
+    # NVENC + WebRTC) in a subprocess and ships raw frames back via shared
+    # memory, so the control loops stay as fast as `axol teleop`. Only use it
+    # when it exported raw frames for every observation camera; otherwise tear
+    # it down and fall back to the in-process camera path (robot owns cameras).
+    relay = _start_video_relay(cfg, dataset_resolution)
+    expected = set(cfg.robot_config.observation_cameras().keys())
+    use_relay = relay is not None and expected <= set(relay.raw_cameras)
+    if use_relay:
+        robot.set_external_cameras({k: relay.raw_cameras[k] for k in expected})
+    elif relay is not None:
+        _logger.info(
+            "video relay exported raw frames for %s but the dataset needs %s; "
+            "using the in-process camera path instead.",
+            sorted(relay.raw_cameras),
+            sorted(expected),
+        )
+        relay.shutdown()
+        relay = None
+
+    # Connect first — cameras auto-detect resolution and FPS on open, which
+    # is then used to define the dataset observation features. With the relay
+    # the robot's cameras are shared-memory proxies, so this only opens the arms.
+    # If any of this setup fails, tear the relay subprocess down so it doesn't
+    # leak a held camera (it is daemonic, but a long-lived parent could outlive
+    # the failure).
+    try:
+        robot.connect()
+
+        # The dataset lives in the recorder (subprocess or in-process), not here.
+        # Its features come from the robot's joint features + the camera image
+        # dims; the snapshot schema is the joint-observation keys (no images) +
+        # action keys, in a fixed order shared with the recorder's SnapshotReader.
+        action_features = hw_to_dataset_features(robot.action_features, ACTION)
+        obs_features = hw_to_dataset_features(robot.observation_features, OBS_STR)
+        features = {**action_features, **obs_features}
+        obs_keys = list(robot.get_joint_observation().keys())
+        action_keys = list(robot.action_features.keys())
+
+        pos_l, pos_r = robot.positions
+        teleop.connect(q_start_left=pos_l, q_start_right=pos_r)
+
+        # Stream the overhead + wrist cameras to the headset so the operator can
+        # see the scene and grippers. With the relay this is the subprocess's
+        # WebRTC manager (out of process); otherwise fall back to the in-process
+        # relay, which reuses the frames the robot's cameras already decode.
+        if use_relay:
+            teleop.set_video_manager(relay)
+        else:
+            _register_camera_video(robot, teleop)
+    except BaseException:
+        if relay is not None:
+            relay.shutdown()
+        raise
+
+    teleop_action_proc, robot_action_proc, robot_obs_proc = make_default_processors()
+
+    # The dataset capture + encode runs OUT of the control process so its
+    # per-frame numpy / add_frame / save_episode work never shares the GIL with
+    # the 120 Hz control loop. With the relay up, a recorder subprocess attaches
+    # its own readers to the relay's shared-memory frames and owns the dataset;
+    # without a relay (no gst stack) we fall back to capturing in-process.
+    recorder_config = {
+        "repo_id": repo_id,
+        "root": root,
+        "dataset_root": str(dataset_root),
+        "is_complete": is_complete,
+        "features": features,
+        "robot_type": robot.name,
+        "fps": fps,
+        "vcodec": vcodec,
+        "rerun_ip": rerun_ip,
+        "rerun_port": rerun_port,
+        "push_to_hub": push_to_hub,
+        "log_level": cfg.log_level,
+    }
+    try:
+        if is_complete:
+            log_say(f"Resuming existing dataset at {dataset_root}.")
+        if use_relay:
+            recorder: DatasetRecorderProcess | InProcessRecorder = (
+                DatasetRecorderProcess(
+                    raw_cond=relay.raw_cond,
+                    raw_meta=relay.raw_meta,
+                    obs_keys=obs_keys,
+                    action_keys=action_keys,
+                    config=recorder_config,
+                )
+            )
+        else:
+            recorder = InProcessRecorder(recorder_config, robot, robot_obs_proc)
+    except BaseException:
+        if relay is not None:
+            relay.shutdown()
+        raise
+
+    # Background perf samplers (per-second /proc CPU breakdown + Jetson GPU/EMC/
+    # NVENC/thermal). These were the instrumentation for the recording-jitter
+    # investigation; keep them available but only run + print them at DEBUG so the
+    # default INFO output stays the single loop-rate line. Labels map the known
+    # subprocesses (mp spawn children all report comm=python) so the IK solver,
+    # video relay, and dataset recorder are legible in the breakdown.
+    diag: SystemDiag | None = None
+    tegra: TegraStatsDiag | None = None
+    if _logger.isEnabledFor(logging.DEBUG):
+        diag_labels: dict[int, str] = {os.getpid(): "main"}
+        ik_proc = getattr(teleop, "_ik_process", None)
+        if ik_proc is not None and getattr(ik_proc, "pid", None):
+            diag_labels[ik_proc.pid] = "ik"
+        if relay is not None and getattr(relay, "_proc", None) is not None:
+            relay_pid = getattr(relay._proc, "pid", None)
+            if relay_pid:
+                diag_labels[relay_pid] = "relay"
+        if getattr(recorder, "pid", None):
+            diag_labels[recorder.pid] = "recorder"  # type: ignore[union-attr]
+        diag = SystemDiag(diag_labels, _logger)
+        diag.start()
+        tegra = TegraStatsDiag(_logger)  # no-op off-Tegra
+        tegra.start()
+
+    # Keep the relay's raw dataset branch closed until an episode records: the
+    # raw VIC convert + shared-memory copy for every camera is the bulk of the
+    # relay's CPU (~2 cores), and nothing reads raw frames during the pre-record
+    # teleop phase. Closing it there makes that phase as light as `axol teleop`.
+    if relay is not None:
+        relay.set_raw_enabled(False)
+
+    episodes_recorded = 0
+    episode_idx = recorder.episode_count()
+    teleop_interval = 1.0 / teleop_hz
+
+    # Rolling control-loop rate readout, mirroring `axol teleop`: the loop rate
+    # is measured here; vr/ik come from the teleop's ~2s windows. Logged once a
+    # second at INFO so collection-time perf can be compared against teleop.
+    loop_times: list[float] = []
+    last_rate_log = time.perf_counter()
+    # Also break the per-step body into its sections so we can see where the
+    # time goes (joint read, action read, robot send).
+    time_sections = True
+    # `proc` isolates the LeRobot action processors (which native teleop does
+    # not run) from `send`, so `send` is now the pure CAN motion_control
+    # round-trip — directly comparable to teleop's `send`.
+    sect = {"obs": 0.0, "act": 0.0, "proc": 0.0, "send": 0.0}
+
+    # Set when the on-loop coroutines must unwind (Ctrl+C): the hot loop now
+    # runs on the robot's event loop, so a KeyboardInterrupt on the main thread
+    # can't break it directly — it has to exit via this flag before teardown.
+    loop_stop = threading.Event()
+
+    def _stopped() -> bool:
+        return (stop_event is not None and stop_event.is_set()) or loop_stop.is_set()
+
+    # Worst single-iteration stall and scheduler slip within each window. `gap`
+    # is the longest time between consecutive loop iterations (a starved control
+    # thread shows up as gaps >> the 1/teleop_hz period); `slip` is how late the
+    # loop woke past its absolute deadline. Both isolate "the thread lost the
+    # CPU" from "the CAN call itself was slow" — jerk tracks the former.
+    max_gap = {"v": 0.0}
+    max_slip = {"v": 0.0}
+    prev_t0 = {"v": 0.0}
+
+    def _maybe_log_rate(t0: float) -> None:
+        nonlocal last_rate_log, sect
+        loop_times.append(t0)
+        if prev_t0["v"]:
+            gap = t0 - prev_t0["v"]
+            if gap > max_gap["v"]:
+                max_gap["v"] = gap
+        prev_t0["v"] = t0
+        if t0 - last_rate_log < 1.0 or len(loop_times) <= 1:
+            return
+        span = loop_times[-1] - loop_times[0]
+        n = len(loop_times)
+        loop_hz = (n - 1) / span if span > 0 else 0.0
+        _logger.info(
+            "loop: %.1f Hz  vr: %.1f Hz  ik: %.1f Hz",
+            loop_hz,
+            teleop.vr_hz(),
+            teleop.ik_hz(),
+        )
+        # Jitter detail (maxgap/maxslip = "the thread lost the CPU") and the
+        # per-section breakdown stay at DEBUG so INFO is just the rate line.
+        if time_sections:
+            _logger.debug(
+                "loop maxgap=%.1fms maxslip=%.1fms  sections (mean ms): "
+                "obs=%.2f act=%.2f proc=%.2f send=%.2f",
+                1e3 * max_gap["v"],
+                1e3 * max_slip["v"],
+                1e3 * sect["obs"] / n,
+                1e3 * sect["act"] / n,
+                1e3 * sect["proc"] / n,
+                1e3 * sect["send"] / n,
+            )
+            sect = {"obs": 0.0, "act": 0.0, "proc": 0.0, "send": 0.0}
+        loop_times.clear()
+        max_gap["v"] = 0.0
+        max_slip["v"] = 0.0
+        last_rate_log = t0
+
+    # The hot control loop runs *on the robot's event loop* (see
+    # AxolRobot.event_loop) so motion_control is awaited inline — cooperatively
+    # interleaved with CAN telemetry on one thread, exactly like `axol teleop`.
+    # The main thread drives the episode lifecycle (dataset writes, rest-pose
+    # moves) and blocks on each coroutine until the episode (or reset) finishes.
+    async def _episode_loop() -> tuple[bool, bool]:
+        recording = False
+        rerecord = False
+
+        # Absolute-deadline pacing (mirrors `axol teleop`): late wakeups are
+        # corrected on the next cycle instead of stretching the command interval.
+        # Regular command timing matters because motion_control derives its
+        # velocity feedforward by differentiating commanded positions, so a
+        # jittery interval shows up as jerk.
+        deadline = time.perf_counter()
+        while not _stopped():
+            deadline += teleop_interval
+            t0 = time.perf_counter()
+            _maybe_log_rate(t0)
+
+            # Camera reads happen on the capture thread; the control loop only
+            # ever touches joint state.
+            joint_obs = robot.get_joint_observation()
+            t_obs = time.perf_counter()
+            teleop.send_feedback(joint_obs)
+            act = teleop.get_action()
+            t_act = time.perf_counter()
+            act_processed = teleop_action_proc((act, joint_obs))
+            robot_act = robot_action_proc((act_processed, joint_obs))
+            t_proc = time.perf_counter()
+            await robot.send_action_async(robot_act)
+            t_send = time.perf_counter()
+            sect["obs"] += t_obs - t0
+            sect["act"] += t_act - t_obs
+            sect["proc"] += t_proc - t_act
+            sect["send"] += t_send - t_proc
+
+            recorder.publish(joint_obs, act_processed, t0)
+
+            events = teleop.get_teleop_events()
+
+            if events.get("start_recording") and not recording:
+                recording = True
+                # Open the relay's raw branch so the recorder has frames, then
+                # tell the recorder to start an episode.
+                if relay is not None:
+                    relay.set_raw_enabled(True)
+                recorder.start_episode(task)
+                log_say("Recording started.")
+
+            if events[TeleopEvents.TERMINATE_EPISODE]:
+                teleop.send_feedback_state(VRState.SAVING)
+                break
+            if events[TeleopEvents.RERECORD_EPISODE]:
+                rerecord = True
+                break
+
+            await asyncio.sleep(max(0.0, deadline - time.perf_counter()))
+            slip = time.perf_counter() - deadline
+            if slip > max_slip["v"]:
+                max_slip["v"] = slip
+
+        return recording, rerecord
+
+    async def _reset_loop() -> None:
+        reset_deadline = time.perf_counter() + 30.0
+        deadline = time.perf_counter()
+        while teleop.is_resetting and time.perf_counter() < reset_deadline:
+            if _stopped():
+                break
+            deadline += teleop_interval
+            joint_obs = robot.get_joint_observation()
+            act = teleop.get_action()
+            await robot.send_action_async(robot_action_proc((act, joint_obs)))
+            await asyncio.sleep(max(0.0, deadline - time.perf_counter()))
+
+    def _run_on_robot_loop(coro: Any) -> Any:
+        """Run ``coro`` on the robot's event loop and block until it returns.
+
+        On Ctrl+C, signal the coroutine to unwind and wait for it to finish so
+        it stops commanding the robot before teardown, then re-raise.
+        """
+        fut = asyncio.run_coroutine_threadsafe(coro, robot.event_loop)
+        try:
+            return fut.result()
+        except KeyboardInterrupt:
+            loop_stop.set()
+            try:
+                fut.result(timeout=5.0)
+            except BaseException:
+                fut.cancel()
+            raise
+
+    try:
+        while not _stopped():
+            episode_idx = recorder.episode_count()
+            log_say(
+                f"Episode {episode_idx + 1}: robot is at rest pose. Press record on the VR controller when ready."
+            )
+
+            recording, rerecord = _run_on_robot_loop(_episode_loop())
+
+            # Recording done — close the raw branch so the rest-pose/reset and
+            # next pre-record phase stay light. (The recorder stops its own
+            # capture loop on save/cancel, below.)
+            if relay is not None:
+                relay.set_raw_enabled(False)
+
+            if _stopped():
+                if recording:
+                    recorder.cancel_episode()
+                break
+
+            log_say("Returning to rest pose.")
+            teleop.request_reset()
+            _run_on_robot_loop(_reset_loop())
+            # Drain VR events fired during the reset move.
+            teleop.get_teleop_events()
+
+            if rerecord:
+                log_say("Re-recording episode.")
+                if recording:
+                    recorder.cancel_episode()
+                continue
+
+            if recording:
+                log_say("Saving episode…")
+                recorder.save_episode()
+                episodes_recorded += 1
+                log_say(
+                    f"Saved episode {recorder.episode_count()} "
+                    f"({episodes_recorded} this session)."
+                )
+            else:
+                log_say("Episode ended before recording started, skipping.")
+            teleop.send_feedback_state(VRState.DATA_COLLECTION)
+
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        teleop.send_feedback_error()
+        raise
+    finally:
+        log_say("Stopping.")
+
+        if diag is not None:
+            diag.stop()
+        if tegra is not None:
+            tegra.stop()
+
+        robot.disconnect()
+        teleop.disconnect()
+        # Recorder owns the dataset: finalize, optional push, and empty-dataset
+        # cleanup all happen in recorder.close().
+        recorder.close()
+        if relay is not None:
+            relay.shutdown()
+
+        # Restore the process's original CPU affinity (a serve process is
+        # long-lived and runs other operations after this one).
+        if _orig_affinity is not None:
+            try:
+                os.sched_setaffinity(0, _orig_affinity)
+            except OSError:
+                pass

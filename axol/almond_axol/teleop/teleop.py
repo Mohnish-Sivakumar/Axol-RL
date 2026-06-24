@@ -1,0 +1,443 @@
+"""
+VR teleoperation for the Axol robot.
+
+VRTeleop connects a VRServer (headset input) and a MotionControl implementation
+(Axol hardware or Sim visualizer) into a single runnable teleop session. IK
+runs in a separate subprocess so JAX/CUDA never blocks the asyncio event loop.
+
+Typical usage::
+
+    from almond_axol.robot import Sim
+    from almond_axol.teleop import VRTeleop
+
+    async def main():
+        sim = Sim()
+        async with VRTeleop(sim) as teleop:
+            await teleop.run()
+
+Or with custom components::
+
+    async with VRTeleop(
+        Axol(),
+        config=VRTeleopConfig(teleop_max_vel=2.0),
+        vr_server_config=VRServerConfig(port=9000),
+    ) as teleop:
+        await teleop.run()
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import multiprocessing
+import multiprocessing.connection
+import multiprocessing.context
+import os
+import threading
+import time
+
+import numpy as np
+
+from ..kinematics import KinematicsConfig
+from ..robot.base import RobotBase
+from ..utils.jetson_diag import TegraStatsDiag
+from ..utils.proc_diag import SystemDiag
+from ..vr.config import VRServerConfig
+from ..vr.server import VRServer
+from .config import VRTeleopConfig
+from .core import VRTeleopCore
+from .worker import run_ik_worker
+
+_logger = logging.getLogger(__name__)
+
+
+class VRTeleop:
+    """Connects a VR headset and robot into a teleoperation session.
+
+    IK runs in a dedicated subprocess; the main process handles frame
+    dispatch, smoothing, reset trajectory playback, and robot I/O.
+
+    Args:
+        robot:             Hardware or simulation target implementing :class:`MotionControl`.
+        config:            Teleop session parameters (rest poses, loop frequency).
+        kinematics_config: IK solver parameters forwarded to the subprocess.
+        vr_server_config:  VR WebSocket server parameters (port, TLS certs).
+    """
+
+    def __init__(
+        self,
+        robot: RobotBase,
+        *,
+        config: VRTeleopConfig = VRTeleopConfig(),
+        kinematics_config: KinematicsConfig = KinematicsConfig(),
+        vr_server_config: VRServerConfig = VRServerConfig(),
+    ) -> None:
+        """Construct the teleoperation session.
+
+        No network connections or subprocesses are started until :meth:`enable`
+        (or ``async with``) is called.
+
+        Args:
+            robot:             Hardware or simulation target implementing :class:`RobotBase`.
+            config:            Teleop loop parameters (rest poses, frequency, velocity limits).
+            kinematics_config: IK solver cost weights forwarded to the IK subprocess.
+            vr_server_config:  VR WebSocket server parameters (port, TLS certs).
+        """
+        self._robot = robot
+        self._config = config
+        self._kinematics_config = kinematics_config
+        self._vr_server = VRServer(vr_server_config)
+        self._vr_server.set_on_frame(self._on_vr_frame)
+
+        # Engage toggle, EMA/trapezoidal smoothing, and reset handling all live
+        # in the shared core so this flow and `axol collect-data` (AxolVRTeleop)
+        # cannot drift apart.
+        self._core = VRTeleopCore(config, _logger, self._broadcast_tracking)
+
+        self._parent_conn: multiprocessing.connection.Connection | None = None
+        self._ik_process: multiprocessing.context.SpawnProcess | None = None
+        self._ik_thread: threading.Thread | None = None
+        self._ik_stop: threading.Event = threading.Event()
+        # Stashed only so the CPU diag can label the relay subprocess.
+        self._video_manager: object | None = None
+
+        self._ik_loop_times: list[float] = []
+        self._ik_loop_times_lock: threading.Lock = threading.Lock()
+        self._vr_frame_times: list[float] = []
+        self._vr_frame_times_lock: threading.Lock = threading.Lock()
+
+        self._vr_thread: threading.Thread | None = None
+        self._vr_stop: threading.Event = threading.Event()
+        self._vr_ready: threading.Event = threading.Event()
+        # Event loop of the VR server thread, captured so the IK thread can
+        # broadcast tracking-state changes to the headset.
+        self._vr_loop: asyncio.AbstractEventLoop | None = None
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def _run_vr_thread(self) -> None:
+        """Run the VR WebSocket server in its own asyncio event loop.
+
+        Keeping VR in a dedicated thread prevents burst WebSocket callbacks
+        from contending with the IK thread for the GIL or CPU time.
+        """
+
+        async def _serve() -> None:
+            self._vr_loop = asyncio.get_running_loop()
+            await self._vr_server.enable()
+            self._vr_ready.set()
+            while not self._vr_stop.is_set():
+                await asyncio.sleep(0.05)
+            await self._vr_server.disable()
+
+        asyncio.run(_serve())
+
+    def _broadcast_tracking(self, enabled: bool) -> None:
+        """Push the engage-toggle state to the headset (fire-and-forget).
+
+        The VR app uses it to allow screen repositioning (trigger grabs) only
+        while the robot isn't being controlled. Safe to call from any thread.
+        """
+        if self._vr_loop is None:
+            return
+        text = json.dumps({"type": "tracking", "value": enabled})
+        try:
+            asyncio.run_coroutine_threadsafe(
+                self._vr_server.broadcast_text(text), self._vr_loop
+            )
+        except RuntimeError:
+            pass  # VR loop already shut down
+
+    async def enable(self) -> None:
+        """Start the VR server, robot, and IK subprocess."""
+        self._vr_stop.clear()
+        self._vr_ready.clear()
+        self._vr_thread = threading.Thread(
+            target=self._run_vr_thread, daemon=True, name="vr-server"
+        )
+        self._vr_thread.start()
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self._vr_ready.wait)
+
+        await self._robot.enable()
+
+        pos_l, pos_r = await self._robot.get_positions()
+        self._core.set_initial_grips(
+            pos_l[7] if pos_l is not None else None,
+            pos_r[7] if pos_r is not None else None,
+        )
+
+        ctx = multiprocessing.get_context("spawn")
+        parent_conn, child_conn = ctx.Pipe()
+        self._parent_conn = parent_conn
+
+        process = ctx.Process(
+            target=run_ik_worker,
+            args=(
+                child_conn,
+                self._config,
+                self._kinematics_config,
+                pos_l[:7] if pos_l is not None else None,
+                pos_r[:7] if pos_r is not None else None,
+            ),
+            daemon=True,
+        )
+        process.start()
+        child_conn.close()
+        self._ik_process = process
+
+        loop = asyncio.get_running_loop()
+        msg = await loop.run_in_executor(None, parent_conn.recv)
+        assert isinstance(msg, tuple) and msg[0] == "ready"
+        _, q_init, left_indices, right_indices, startup_traj = msg
+        self._core.set_solution(q_init, left_indices, right_indices)
+
+        cur_l, cur_r = await self._robot.get_positions()
+        self._core.seed_filters(cur_l, cur_r)
+        self._core.set_startup_trajectory(startup_traj)
+
+        self._ik_stop.clear()
+        self._ik_thread = threading.Thread(
+            target=self._ik_loop, daemon=True, name="ik-loop"
+        )
+        self._ik_thread.start()
+
+    async def disable(self) -> None:
+        """Disable motors, stop IK subprocess, and stop VR server."""
+        if self._ik_thread is not None:
+            self._ik_stop.set()
+            self._ik_thread.join(timeout=3.0)
+            self._ik_thread = None
+
+        if self._parent_conn is not None:
+            try:
+                self._parent_conn.send(None)
+            except Exception:
+                pass
+            self._parent_conn.close()
+            self._parent_conn = None
+
+        if self._ik_process is not None:
+            self._ik_process.join(timeout=3.0)
+            if self._ik_process.is_alive():
+                self._ik_process.terminate()
+            self._ik_process = None
+
+        if self._vr_thread is not None:
+            self._vr_stop.set()
+            self._vr_thread.join(timeout=5.0)
+            self._vr_thread = None
+
+        await self._robot.disable()
+
+    async def __aenter__(self) -> VRTeleop:
+        await self.enable()
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        await self.disable()
+
+    def set_video_sources(self, sources: dict[str, object] | None) -> None:
+        """Stream camera frames to the headset via WebRTC.
+
+        Each value is a connected ``ZedCamera`` / stereo eye (registered
+        directly) or any raw-frame source exposing ``width`` / ``height`` /
+        ``fps`` + ``wait_next``; see
+        :meth:`almond_axol.vr.server.VRServer.set_video_sources`. Must be
+        called after :meth:`enable` (so the VR server exists). Safe to call
+        from any thread. Requires the GStreamer NVENC stack (``axol
+        gst.install``); without it video is silently disabled.
+        """
+        self._vr_server.set_video_sources(sources)  # type: ignore[arg-type]
+
+    def set_video_manager(self, manager: object | None) -> None:
+        """Stream camera video via a pre-built WebRTC manager.
+
+        Used with the out-of-process video relay
+        (:class:`almond_axol.vr.video_proc.VideoRelayProcess`) so encoding
+        and RTP traffic never contend with the teleop control loops. Must
+        be called after :meth:`enable`. Safe to call from any thread.
+        """
+        self._video_manager = manager
+        self._vr_server.set_video_manager(manager)
+
+    # ------------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------------
+
+    async def run(self) -> None:
+        """Run the teleop control loop until cancelled."""
+        interval = 1.0 / self._config.frequency
+        loop_times: list[float] = []
+        last_log = time.perf_counter()
+        # Per-section timing, matching `axol collect-data` so the two flows can
+        # be compared directly: `step` is the smoothing, `send` is the CAN
+        # motion_control round-trip. A `send` that stays flat here but inflates
+        # under collect-data points at cross-thread GIL contention, not the bus.
+        sect = {"step": 0.0, "send": 0.0}
+        max_gap = 0.0  # worst loop-iteration spacing within the window
+        max_slip = 0.0  # worst lateness past the absolute deadline
+        prev_iter = 0.0
+
+        # Same /proc CPU sampler as collect-data, so the two flows' per-core
+        # saturation + hottest process/thread breakdowns line up exactly.
+        diag_labels: dict[int, str] = {os.getpid(): "main"}
+        if self._ik_process is not None and getattr(self._ik_process, "pid", None):
+            diag_labels[self._ik_process.pid] = "ik"
+        relay_proc = getattr(self._video_manager, "_proc", None)
+        if getattr(relay_proc, "pid", None):
+            diag_labels[relay_proc.pid] = "relay"
+        diag = SystemDiag(diag_labels, _logger)
+        diag.start()
+        # Jetson GPU / EMC / NVENC / per-core-freq / thermal sampler. This is the
+        # A/B baseline for collect-data: teleop runs with the relay raw branch
+        # closed, so its diag/tegra lines isolate the record-phase delta.
+        tegra = TegraStatsDiag(_logger)
+        tegra.start()
+
+        _logger.info("VRTeleop loop started at %.0f Hz", self._config.frequency)
+        # Track an absolute deadline so late wakeups are corrected in the next
+        # cycle rather than accumulating as permanent drift.
+        deadline = time.perf_counter()
+        try:
+            while True:
+                deadline += interval
+                t_start = time.perf_counter()
+                left, right = self.step()
+                t_step = time.perf_counter()
+                await self._robot.motion_control(left=left, right=right)
+
+                now = time.perf_counter()
+                sect["step"] += t_step - t_start
+                sect["send"] += now - t_step
+                if prev_iter:
+                    max_gap = max(max_gap, now - prev_iter)
+                prev_iter = now
+                loop_times.append(now)
+                if now - last_log >= 1.0 and len(loop_times) > 1:
+                    total = loop_times[-1] - loop_times[0]
+                    rate = (len(loop_times) - 1) / total
+                    with self._ik_loop_times_lock:
+                        ik_times_snap = list(self._ik_loop_times)
+                    if len(ik_times_snap) >= 2:
+                        ik_total = ik_times_snap[-1] - ik_times_snap[0]
+                        ik_hz = (
+                            (len(ik_times_snap) - 1) / ik_total if ik_total > 0 else 0.0
+                        )
+                        with self._vr_frame_times_lock:
+                            vr_times_snap = list(self._vr_frame_times)
+                        if len(vr_times_snap) >= 2:
+                            vr_total = vr_times_snap[-1] - vr_times_snap[0]
+                            vr_hz = (
+                                (len(vr_times_snap) - 1) / vr_total
+                                if vr_total > 0
+                                else 0.0
+                            )
+                            _logger.info(
+                                "loop: %.1f Hz  vr: %.1f Hz  ik: %.1f Hz",
+                                rate,
+                                vr_hz,
+                                ik_hz,
+                            )
+                        else:
+                            _logger.info("loop: %.1f Hz  ik: %.1f Hz", rate, ik_hz)
+                    else:
+                        _logger.info("loop: %.1f Hz", rate)
+                    n = len(loop_times)
+                    _logger.debug(
+                        "loop sections (mean ms): step=%.2f send=%.2f  "
+                        "maxgap=%.1fms maxslip=%.1fms",
+                        1e3 * sect["step"] / n,
+                        1e3 * sect["send"] / n,
+                        1e3 * max_gap,
+                        1e3 * max_slip,
+                    )
+                    sect = {"step": 0.0, "send": 0.0}
+                    max_gap = 0.0
+                    max_slip = 0.0
+                    loop_times.clear()
+                    last_log = now
+
+                await asyncio.sleep(max(0.0, deadline - time.perf_counter()))
+                slip = time.perf_counter() - deadline
+                if slip > max_slip:
+                    max_slip = slip
+        except asyncio.CancelledError:
+            pass
+        finally:
+            diag.stop()
+            tegra.stop()
+
+    # ------------------------------------------------------------------
+    # Step
+    # ------------------------------------------------------------------
+
+    def step(self) -> tuple[np.ndarray | None, np.ndarray | None]:
+        """Return the latest smoothed joint positions.
+
+        Returns ``(None, None)`` until the IK subprocess is ready. Once ready,
+        always returns positions so the robot actively holds its commanded pose.
+        The smoothing itself lives in :meth:`VRTeleopCore.compute_output` so it
+        stays identical to the ``collect-data`` flow.
+
+        Returns:
+            Tuple ``(left, right)`` where each is a shape (8,) float32 array
+            of joint positions in radians (Joint enum order), or ``None``
+            if not yet ready.
+        """
+        out = self._core.compute_output()
+        if out is None:
+            return None, None
+        return out[:8], out[8:]
+
+    # ------------------------------------------------------------------
+    # VR frame callback (runs on every incoming frame)
+    # ------------------------------------------------------------------
+
+    def _on_vr_frame(self, frame) -> None:
+        """Latch the reset rising edge as soon as the frame arrives.
+
+        Called from the VR server thread; uses a lock for the frame-time list.
+        """
+        now = time.perf_counter()
+        with self._vr_frame_times_lock:
+            self._vr_frame_times.append(now)
+            while (
+                len(self._vr_frame_times) > 1
+                and self._vr_frame_times[-1] - self._vr_frame_times[0] > 2.0
+            ):
+                self._vr_frame_times.pop(0)
+        self._core.note_frame_reset(frame.reset)
+
+    # ------------------------------------------------------------------
+    # IK loop (daemon thread)
+    # ------------------------------------------------------------------
+
+    def _note_ik_sample(self, now: float) -> None:
+        with self._ik_loop_times_lock:
+            self._ik_loop_times.append(now)
+            while (
+                len(self._ik_loop_times) > 1
+                and self._ik_loop_times[-1] - self._ik_loop_times[0] > 2.0
+            ):
+                self._ik_loop_times.pop(0)
+
+    def _ik_loop(self) -> None:
+        """Dispatch VR frames to the IK subprocess via the shared core.
+
+        Runs in a dedicated daemon thread so asyncio event-loop activity (e.g.
+        VR WebSocket burst callbacks) cannot delay IK scheduling. All the engage
+        / reset / dispatch logic lives in :meth:`VRTeleopCore.run_ik_loop`, so
+        it stays identical to the ``collect-data`` flow.
+        """
+        assert self._parent_conn is not None
+        self._core.run_ik_loop(
+            self._parent_conn,
+            self._vr_server.get_frame,
+            self._ik_stop,
+            lambda: self._ik_process is None or self._ik_process.is_alive(),
+            self._note_ik_sample,
+        )
