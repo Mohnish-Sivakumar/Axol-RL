@@ -40,6 +40,9 @@ AXOLRL/
   rl/
     Compact research bundle for the imitation + PPO experiments.
 
+  AxolRLFineTuner/
+    Reusable wrapper layer around the v2 imitation-to-PPO workflow.
+
   bimanual/
     Two-arm PyBullet environment, scripted controller, PPO residual trainer,
     and a saved PPO checkpoint.
@@ -261,6 +264,41 @@ Notes on the checkpoints in `rl/policies/`:
 | `finetuned_demo.zip` | Cleaner visual checkpoint that used extra expert-refresh examples; useful for demos, but not pure PPO-only RL. |
 
 The root v2 demo uses `finetuned_points.zip`, not the `rl/policies/` files.
+
+## The `AxolRLFineTuner/` Wrapper
+
+`AxolRLFineTuner/` is the start of a cleaner reusable API around the v2
+imitation-to-RL setup.
+
+It does not replace the working scripts yet. Instead, it wraps them so the repo
+has a clear path toward an SDK-style module.
+
+```python
+from AxolRLFineTuner import AxolRLFineTuner
+
+tuner = AxolRLFineTuner()
+result = tuner.evaluate()
+tuner.run_gui_demo()
+tuner.fine_tune()
+```
+
+The folder contains:
+
+| File | Purpose |
+|---|---|
+| `config.py` | Runtime and training dataclasses. |
+| `fine_tuner.py` | Main `AxolRLFineTuner` class. |
+| `env_wrappers.py` | Environment constructors for v2-style training/eval. |
+| `evaluators.py` | Held-out seed evaluation helpers. |
+| `checkpoints.py` | PPO checkpoint load/save helpers. |
+| `demos.py` | Small CLI for evaluate/gui/train commands. |
+
+Example:
+
+```bash
+python -m AxolRLFineTuner.demos evaluate
+python -m AxolRLFineTuner.demos gui
+```
 
 ## Algorithm Summary
 
